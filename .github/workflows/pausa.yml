@@ -1,0 +1,75 @@
+# Aggiorna pausa.json quando il proprietario apre o chiude una segnalazione PAUSA.
+# Tutto cio' che scrivono altri viene ignorato e non viene mai copiato da nessuna parte.
+name: pausa
+on:
+  issues:
+    types: [opened, closed, reopened]
+permissions:
+  contents: write
+  issues: read
+jobs:
+  stato:
+    if: >-
+      github.event.sender.login == 'Alacre-gestione' &&
+      github.event.issue.user.login == 'Alacre-gestione' &&
+      github.event.issue.title == 'PAUSA'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Aggiorna lo stato
+        env:
+          TOKEN: ${{ github.token }}
+          NUMERO: ${{ github.event.issue.number }}
+        shell: python3 {0}
+        run: |
+          import base64, json, os, time, urllib.error, urllib.request
+          PROPRIETARIO = "alacre-gestione"
+          BASE = os.environ["GITHUB_API_URL"] + "/repos/" + os.environ["GITHUB_REPOSITORY"]
+
+          def api(metodo, percorso, dati=None):
+              r = urllib.request.Request(
+                  BASE + percorso, method=metodo,
+                  data=json.dumps(dati).encode() if dati is not None else None,
+                  headers={"Authorization": "Bearer " + os.environ["TOKEN"],
+                           "Accept": "application/vnd.github+json",
+                           "Content-Type": "application/json"})
+              with urllib.request.urlopen(r, timeout=20) as risposta:
+                  return json.load(risposta)
+
+          def valida(s):
+              return (s["state"] == "open" and s["title"] == "PAUSA"
+                      and "pull_request" not in s
+                      and s["user"]["login"].lower() == PROPRIETARIO)
+
+          def calcola():
+              # La segnalazione appena toccata si rilegge da sola: l'elenco puo' essere in ritardo.
+              elenco = {s["number"]: s for s in
+                        api("GET", "/issues?state=open&creator=Alacre-gestione&per_page=100")}
+              attuale = api("GET", "/issues/" + str(int(os.environ["NUMERO"])))
+              elenco[attuale["number"]] = attuale
+              date = sorted(s["created_at"] for s in elenco.values() if valida(s))
+              return {"pausa": bool(date), "creata_utc": date[-1] if date else None}
+
+          for tentativo in range(5):
+              testo = json.dumps(calcola()) + "\n"
+              corpo = {"message": "Aggiorna stato"}
+              try:
+                  vecchio = api("GET", "/contents/pausa.json")
+                  if base64.b64decode(vecchio["content"]).decode() == testo:
+                      print("Stato gia' aggiornato")
+                      break
+                  corpo["sha"] = vecchio["sha"]
+              except urllib.error.HTTPError as e:
+                  if e.code != 404:
+                      raise
+              corpo["content"] = base64.b64encode(testo.encode()).decode()
+              try:
+                  api("PUT", "/contents/pausa.json", corpo)
+                  print("Stato salvato: " + testo)
+                  break
+              except urllib.error.HTTPError as e:
+                  if e.code not in (409, 422):
+                      raise
+                  time.sleep(2 + tentativo)
+          else:
+              raise SystemExit("Stato non salvato dopo 5 tentativi")
